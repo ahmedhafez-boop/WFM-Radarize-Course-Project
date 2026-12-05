@@ -63,6 +63,16 @@ git clone https://github.com/AhmedTarek62/wavesfm.git wavesfm
 
 The notebooks use the local folders above and do not download data or weights.
 
+## Upstream sources
+
+- [WavesFM open-source model](https://github.com/AhmedTarek62/wavesfm) — the
+  shared wireless foundation-model code and fine-tuning utilities used here.
+- [Radarize official repository](https://github.com/ConnectedSystemsLab/radarize_ae)
+  — the reference Radarize pipeline, configuration files, Cartographer tools,
+  and evaluation scripts.
+- [Radarize dataset and released evaluation assets](https://zenodo.org/records/11093859)
+  — the official download source linked by the Radarize repository.
+
 `main_0.yaml` is the official Radarize split configuration used for the local
 controlled comparison: 83 training sequences, 13 validation sequences, and
 the fixed 29-sequence test set. It is one official configuration, not the
