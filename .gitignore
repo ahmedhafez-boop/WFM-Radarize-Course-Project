@@ -1,0 +1,28 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Local data and downloaded releases
+*.zip
+Radarize dataset/
+eval/
+extracted/
+NTU-Fi_HAR/
+test_data.npy
+training_data.npy
+
+# Large model files and generated caches
+wavesfm/*.pth
+*_cache/
+*_cache_*/
+radarize_ae/output_*/
+radarize_ae/*_output/
+wfm_radarize_runs/
+
+# External repositories (clone these separately when needed)
+radarize_ae/
+wavesfm/
+
+# Notebook and experiment outputs
+.ipynb_checkpoints/
+*.log

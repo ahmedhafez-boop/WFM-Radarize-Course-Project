@@ -1,0 +1,515 @@
+\documentclass[preprint]{article}
+
+% This file is a scientifically corrected revision of the supplied draft.
+% It intentionally reports the local main_0 results separately from the
+% five-split values published in Radarize.
+\usepackage[preprint]{neurips_2026}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+
+\title{Evaluating a Multimodal Wireless Foundation Model for Unified Radar-Based SLAM}
+
+\author{
+\begin{tabular}{ccc}
+\textbf{Ahmed Y. Hafez}\textsuperscript{1} &
+\textbf{Samira Ebrahimi Kahou}\textsuperscript{1} &
+\textbf{Hatem Abou-Zeid}\textsuperscript{1} \\
+\multicolumn{3}{c}{\textsuperscript{1}Department of Electrical and Software Engineering, University of Calgary} \\
+\multicolumn{3}{c}{Calgary, Alberta, Canada}
+\end{tabular}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Radar SLAM can operate in darkness and does not require camera images, but
+existing systems often use separate neural networks for velocity, rotation,
+and scan estimation.  We study whether a pretrained multimodal wireless
+foundation model, WavesFM (WFM), can replace these task-specific models in the
+Radarize radar SLAM pipeline.  We construct a shared WFM backbone with
+task-specific radar adapters and heads, and evaluate linear probing, FT2, LoRA,
+full supervised fine-tuning, temporal frame-role embeddings, azimuth-aware
+rotation features, and recurrent state.  We use
+the Radarize \texttt{main\_0} split: 83 training, 13 validation, and 29 held-out test
+sequences.  Predictions from the selected staged and complete experiments are
+exported in Radarize format and passed through the same Cartographer and
+trajectory evaluator.
+
+The strongest result is a WFM velocity replacement: it obtains translation
+APE $0.536424$ m compared with $0.534022$ m for our local Radarize repository
+reproduction on the same 29-sequence split.  WFM rotation improves strongly
+when temporal order is represented, but remains worse than the dedicated
+Radarize rotation model.  The best complete WFM composition obtains translation
+APE $0.871908$ m, so it does not yet replace Radarize end-to-end.  WFM mapping
+also achieves high foreground Dice, but its extracted scans are less useful to
+Cartographer than the Radarize U-Net scans.  These results show that WFM
+pretraining transfers well to velocity estimation, while long-horizon temporal
+and scan-geometry consistency remain the main barriers to a complete
+replacement.
+\end{abstract}
+
+\section{Introduction}
+
+Simultaneous localization and mapping (SLAM) estimates a robot trajectory while
+constructing a map.  Cameras are affected by lighting and raise privacy
+concerns, while LiDAR can be expensive.  Radar is attractive because it can
+operate in darkness and can provide motion and geometric information without
+capturing ordinary images.  Radarize introduced a radar-only SLAM pipeline that
+uses Doppler and range--azimuth heatmaps for odometry and scan estimation
+\cite{radarize}.
+
+Radarize contains three learned components.  ECA-ResNet18-style networks
+estimate translational velocity from Doppler--azimuth heatmaps and relative
+rotation from range--azimuth observations, while a U-Net segments range--azimuth
+heatmaps into range scans.  The resulting velocity, rotation, and scans are
+converted to ROS bags and processed by Google Cartographer.
+
+WavesFM is a pretrained transformer-based wireless foundation model designed to
+transfer representations across wireless modalities and downstream tasks
+\cite{wavesfm}.  Our question is not whether a foundation model can replace
+Cartographer.  Instead, we ask whether one shared WFM backbone with task heads
+can replace the three Radarize neural-network blocks while preserving SLAM
+accuracy.
+
+The study is deliberately controlled.  We first replace one Radarize block at a
+time, then compose the best WFM components.  We report both frame-level task
+metrics and end-to-end Cartographer metrics because a good individual
+prediction does not necessarily produce a stable long-horizon trajectory.
+Our contributions are (i) a task-separated WFM adaptation of the Radarize
+front end, (ii) a controlled comparison of full and parameter-efficient
+adaptation, including temporal rotation models, and (iii) an
+analysis of why frame-level improvements do not necessarily transfer to SLAM.
+
+\section{Background and problem formulation}
+
+Let $D_t$ denote the Doppler--azimuth representation at time $t$ and let
+$R_t$ denote the range--azimuth representation.  Radarize estimates
+
+\begin{align}
+\hat{v}_t &= f_v(D_t), \\
+\hat{\theta}_t &= f_r(R_{t-k},R_t), \\
+\hat{S}_t &= f_s(R_t),
+\end{align}
+
+where $\hat{v}_t$ is planar velocity, $\hat{\theta}_t$ is relative yaw, and
+$\hat{S}_t$ is a segmentation or scan representation.  Cartographer receives
+the estimated odometry and range scans and produces a globally corrected
+trajectory and map.
+
+Our WFM implementation uses a shared pretrained backbone and task-specific
+interfaces:
+
+\begin{equation}
+\hat{v}_t = h_v(g_v(D_t)), \quad
+\hat{\theta}_t = h_r(g_r(R_{t-k},R_t)), \quad
+\hat{S}_t = h_s(g_s(R_t)),
+\end{equation}
+
+where $g_v$, $g_r$, and $g_s$ are input adapters and $h_v$, $h_r$, and $h_s$
+are task heads.  The WFM ViT backbone itself is not redesigned.  Some
+experiments train its input embedding or selected transformer blocks, while
+others keep most of the backbone frozen.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{proposed_pipeline.png}
+\caption{Conceptual WFM replacement pipeline.  Radar frames are converted to
+Radarize heatmaps, processed by a shared WavesFM vision encoder, and passed to
+separate segmentation, rotation, and velocity heads.  The resulting range scan
+and odometry are sent to Cartographer.}
+\label{fig:pipeline}
+\end{figure}
+
+\section{Dataset and preprocessing}
+
+The complete Radarize release contains 146 trajectories from four buildings
+and three platforms.  The primary experiment uses the official \texttt{main\_0}
+configuration, which contains 83 training sequences, 13 validation sequences,
+and 29 held-out test sequences.  Thus, the reported main experiment uses 125
+configured sequences; it should not be described as training on all 146
+trajectories.  The repository also provides four other official split
+configurations, but this study does not claim a new five-split WFM average.
+
+The original Radarize preprocessing is retained up to the heatmaps.  In the
+provided NPZ files, Doppler--azimuth maps have native size $60\times181$ and
+range--azimuth maps have native size $96\times88$.  Each channel is cleaned
+with finite-value replacement, log magnitude, and per-frame normalization.
+For the shared WFM data path, both branches are then resampled to a common
+$96\times88$ cache size.  Immediately before the WFM vision patch embedding,
+both branches are resized with bilinear interpolation to $224\times224$,
+which is the input size of the WFM vision encoder.  Thus, $224\times224$ is a
+model input size, not the native radar resolution.
+
+The task inputs are separated as follows:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Task & Input \\
+\midrule
+Velocity & Doppler--azimuth heatmaps \\
+Rotation & Ordered previous/current range--azimuth pair \\
+Mapping & Range--azimuth heatmaps \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Rotation requires temporal order.  In the Radarize-compatible export, every
+second radar frame is selected and the rotation estimate uses a four-sampled-
+frame keyframe lag, corresponding to eight raw frames.  Training and export
+use the same normalized preprocessing, subsampling, timestamps, and lag
+convention.  For temporal models, reversing the pair is used as an
+antisymmetry constraint: reversing the frame order should reverse the yaw
+sign.
+
+The complete evaluation order is
+
+\begin{center}
+\texttt{radar NPZ $\rightarrow$ preprocessing $\rightarrow$ WFM heads
+$\rightarrow$ Radarize-format files $\rightarrow$ ROS bags $\rightarrow$
+Cartographer $\rightarrow$ trajectory evaluation}.
+\end{center}
+
+\section{Adaptation methods}
+
+We compare four standard adaptation families.  Linear probing freezes most of
+WFM and trains the task heads and interfaces.  FT2 unfreezes the final two
+transformer blocks in addition to the interfaces and heads.  LoRA inserts
+low-rank trainable matrices into the query and value portions of the attention
+projections while freezing the original WFM parameters.  LoRA+FT2 combines
+both approaches.
+
+For a complete-model screening run, the trainable parameter counts and frame
+metrics were:
+
+\begin{table}[t]
+\centering
+\small
+\caption{Complete WFM adaptation screening.  Lower values are better.}
+\label{tab:adaptation}
+\begin{tabular}{lrrrr}
+\toprule
+Method & Trainable parameters & Flow RMSE & Rotation RMSE & Mapping loss \\
+\midrule
+Linear probing & 510,407 & 0.235849 & 0.073684 & 0.665809 \\
+FT2 & 2,090,439 & 0.200866 & \textbf{0.071973} & \textbf{0.664588} \\
+LoRA & 772,551 & \textbf{0.189155} & 0.076884 & 0.679505 \\
+LoRA + FT2 & 2,352,583 & 0.203047 & 0.077573 & 0.660822 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The final dense FT2 run used all 20,350 training windows and 3,168 validation
+windows.  Its selected epoch had flow RMSE $0.185522$, rotation RMSE
+$0.052535$ rad, mapping loss $0.594232$, and combined loss $0.686537$.
+
+For mapping, the loss combines weighted cross-entropy with a foreground Dice
+term.  For rotation, we use supervised yaw loss together with temporal
+forward/reverse consistency in the temporal experiments.  Accumulated-yaw
+losses are kept as auxiliary terms because making them dominant worsened
+frame-level accuracy.
+
+\section{Evaluation protocol and metrics}
+
+For each Cartographer run, estimated and reference trajectories are synchronized
+and aligned without scale correction.  The local Radarize evaluator computes
+translation and rotation APE and RPE using the evo library, with RPE delta equal
+to one frame.  We corrected a local evaluator typo in which RPE rotation values
+were appended to the APE-rotation array, and then recomputed the local results
+using the corrected evaluator for both methods.
+
+The local results below use the repository names APE and RPE.  We report the
+mean of the per-sequence statistics saved by the evaluator; these values are
+not renamed to RMSE ATE.  The Radarize paper's published Table 4 uses five-split
+ATE/RE summaries, so those values are presented separately in
+Table~\ref{tab:published}.
+
+\section{Results}
+
+\subsection{Complete replacement experiments}
+
+The first complete replacements showed that changing all three blocks at once
+was unstable.  The local \texttt{main\_0} results were:
+
+\begin{table}[t]
+\centering
+\small
+\caption{Complete or near-complete WFM replacements on the 29-sequence
+\texttt{main\_0} test split.  All values are local APE/RPE results.}
+\label{tab:complete}
+\begin{tabular}{lrrrr}
+\toprule
+Method & APE-T & RPE-T & APE-R & RPE-R \\
+\midrule
+Radarize repository reproduction & 0.534022 & 0.017578 & 0.081970 & 0.019833 \\
+First WFM replacement & 3.774490 & 0.026641 & 1.165864 & 0.027697 \\
+LP pilot & 3.812802 & 0.025017 & 1.793573 & 0.030199 \\
+LoRA pilot & 3.943423 & 0.031996 & 1.747612 & 0.029289 \\
+Full LoRA & 4.860413 & 0.024278 & 2.129455 & 0.035245 \\
+LoRA task adapters & 2.786335 & 0.019698 & 0.933074 & 0.033925 \\
+Complete dense FT2 & 2.198688 & 0.023526 & 0.725811 & 0.055502 \\
+Best-component WFM composition & \textbf{0.871908} & \textbf{0.018649} & \textbf{0.175778} & 0.029822 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The best-component composition is not one jointly trained checkpoint.  It
+combines the best separately selected WFM velocity, temporal rotation, and
+mapping branches.  It is the strongest complete WFM composition in this
+study, but it remains worse than the local Radarize reproduction.
+
+\subsection{Velocity replacement}
+
+Velocity is the strongest WFM transfer result.  With the official Radarize
+rotation and scan blocks unchanged, freezing WFM produced translation APE
+$1.339836$ m.  Full fine-tuning reduced it to $0.536424$ m, close to the local
+Radarize value $0.534022$ m.  This is a controlled velocity result, not a
+complete replacement.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Velocity-only replacement.  Official Radarize rotation and scans are
+kept fixed.}
+\label{tab:velocity}
+\begin{tabular}{lrrrr}
+\toprule
+Method & APE-T & RPE-T & APE-R & RPE-R \\
+\midrule
+Radarize repository reproduction & 0.534022 & 0.017578 & 0.081970 & 0.019833 \\
+WFM velocity frozen & 1.339836 & 0.025086 & 0.234903 & 0.020171 \\
+WFM velocity fully fine-tuned & \textbf{0.536424} & 0.018708 & 0.093553 & 0.019788 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Supervised rotation from scratch and WFM initialization}
+
+Following the supervisor's recommendation, we trained the same supervised
+rotation architecture once from random weights and once from the official WFM
+checkpoint.  This was supervised task training, not pretraining a new
+foundation model.  All 6,895,304 parameters were trainable, including the
+visual input embedding.
+
+The best validation results were:
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Initialization & Rotation RMSE & Correlation \\
+\midrule
+Random scratch & 0.045170 rad & 0.7844 \\
+Official WFM + full fine-tuning & \textbf{0.032263 rad} & \textbf{0.8956} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+After export with official Radarize velocity and scans, the random-scratch
+model obtained APE-T $1.487862$ m and APE-R $0.582089$ rad.  The matched
+WFM-initialized model obtained APE-T $0.783025$ m and APE-R $0.169114$ rad.
+Thus, WFM initialization is useful, but it does not by itself solve the
+rotation domain gap.
+
+\subsection{Temporal rotation experiments}
+
+The first WFM rotation model ignored enough temporal structure that its output
+standard deviation was only $0.000417$ rad and its correlation was $0.068$.
+We then added ordered frame pairs, frame-role embeddings, forward/reverse
+training, fixed export-compatible lags, azimuth features, and accumulated-yaw
+objectives.
+
+The strongest pure temporal model was trained with learning rate
+$3\times10^{-5}$, early stopping, and a maximum of 50 epochs.  Early stopping
+selected epoch 25.  It achieved validation RMSE $0.022573$ rad and correlation
+$0.9497$.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Temporal WFM rotation replacements with official Radarize velocity and
+scans.}
+\label{tab:temporal}
+\begin{tabular}{lrrrr}
+\toprule
+Method & APE-T & RPE-T & APE-R & RPE-R \\
+\midrule
+Pair with random lags & 1.795582 & 0.017920 & 0.371065 & 0.056233 \\
+Temporal WFM & 0.707336 & 0.018577 & 0.147676 & 0.024793 \\
+Calibrated temporal WFM & 0.694260 & 0.018524 & 0.129091 & 0.029586 \\
+Extended temporal WFM & 0.582835 & 0.018755 & 0.113918 & 0.027976 \\
+Extended temporal, validation scale 1.019 & 0.580877 & 0.018422 & 0.108654 & 0.030381 \\
+Four-step consistency & 0.579862 & 0.018551 & 0.112687 & \textbf{0.017115} \\
+Adaptive temporal quality gate & \textbf{0.570315} & 0.018693 & 0.108846 & 0.017773 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The adaptive quality gate is the strongest saved pure-WFM temporal result for
+translation APE in this comparison.  It does not beat Radarize on global
+translation or rotation APE.
+
+\subsection{Rotation adaptation ablations}
+
+We also isolated the rotation block while keeping official Radarize velocity
+and scans.  The resulting APE values were:
+
+\begin{table}[t]
+\centering
+\small
+\caption{Rotation-only adaptation ablations with official Radarize velocity and
+scans.}
+\label{tab:rotation}
+\begin{tabular}{lrr}
+\toprule
+Method & APE-T (m) & APE-R (rad) \\
+\midrule
+Random-scratch supervised WFM & 1.487862 & 0.582089 \\
+WFM-initialized supervised WFM & 0.783025 & 0.169114 \\
+LoRA rotation & 0.892290 & 0.172570 \\
+Geometric azimuth-aware rotation & 1.003596 & 0.198690 \\
+True-pair rotation & 1.561827 & 0.318823 \\
+Phase-aware rotation & 0.971143 & 0.198665 \\
+Temporal positional CNN & 1.031952 & 0.195429 \\
+GRU temporal state & 1.016256 & 0.194811 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The CNN and GRU improved some validation or local consistency signals but did
+not improve end-to-end Cartographer performance.  This indicates that the
+remaining problem is long-horizon geometric bias, not simply a lack of model
+capacity or memory.
+
+\subsection{Mapping replacement}
+
+Using identical ground-truth odometry to isolate scan quality, the official
+Radarize U-Net produced translation APE $0.227723$ m.  The WFM LoRA scan and
+supervised WFM mapping produced $0.492948$ m and $0.547437$ m, respectively.
+The WFM task-adapter scan nevertheless had foreground Dice $0.96464$ and range
+scan MAE $0.33543$ m on the test diagnostics.  Thus, high pixel overlap did not
+guarantee accurate first-hit range geometry or temporal scan consistency.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Mapping-only comparison with identical ground-truth odometry.}
+\label{tab:mapping}
+\begin{tabular}{lrrrr}
+\toprule
+Scan branch & APE-T & RPE-T & APE-R & RPE-R \\
+\midrule
+Official Radarize U-Net & \textbf{0.227723} & 0.006650 & \textbf{0.047881} & \textbf{0.009290} \\
+WFM LoRA task scan & 0.492948 & \textbf{0.006549} & 0.106323 & 0.011773 \\
+WFM supervised mapping & 0.547437 & 0.006545 & 0.106058 & 0.011665 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Comparison with the Radarize paper}
+
+Radarize Table 4 reports five-split ATE/RE values.  These published values are
+not mixed with our local 29-sequence APE/RPE values:
+
+\begin{table}[t]
+\centering
+\small
+\caption{Published Radarize Table 4 values \cite{radarize}.  These are five-split
+ATE/RE summaries, not our local \texttt{main\_0} APE/RPE reproduction.}
+\label{tab:published}
+\begin{tabular}{lrrrr}
+\toprule
+Method & ATE-T (m) & ATE-R (rad) & RE-T (m) & RE-R (rad) \\
+\midrule
+RadarHD scan only & 4.833 & 0.751 & 0.045 & 0.726 \\
+milliEgo + RadarHD & 3.900 & 0.808 & 0.022 & 0.780 \\
+RNIN + RadarHD & 3.299 & 0.541 & 0.020 & 0.522 \\
+Radarize odometry + RadarHD & 0.658 & 0.154 & 0.018 & 0.149 \\
+Radarize odometry + Radarize scans & 0.606 & 0.116 & 0.017 & 0.113 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Our WFM Cartographer results are currently reported on \texttt{main\_0}, not as a new
+five-split WFM average.  The current WSL installation does not expose ROS
+Noetic or `roslaunch`, so the new WFM split-specific predictions for
+\texttt{main\_1}--\texttt{main\_4} have not been passed through a newly executed Cartographer
+evaluation.  Consequently, the paper must not claim a completed five-split
+WFM comparison.
+
+\section{Discussion}
+
+The strongest positive result is the velocity-only replacement.  WFM obtains
+translation APE $0.536424$ m, only $0.002402$ m above the local Radarize
+reproduction.  This suggests that WFM's pretrained wireless representation
+transfers effectively to Doppler-based velocity estimation.
+
+Rotation is more difficult because a small yaw bias changes the direction of
+all subsequent integrated translations.  Temporal role embeddings, reverse
+training, fixed lag matching, azimuth correlation, and sequence-aware losses
+improve frame-level rotation metrics, but residual bias remains over long
+sequences.  More epochs alone did not solve this issue.
+
+Mapping reveals a second mismatch.  WFM can obtain high segmentation Dice, but
+Cartographer requires geometrically accurate and temporally stable scans.  The
+current WFM scan branch therefore remains weaker than the dedicated Radarize
+U-Net.
+
+The complete WFM composition is not better than Radarize.  The correct
+interpretation is that WFM is promising as a transferable shared backbone and
+as a velocity estimator, but it is not yet a drop-in replacement for all three
+Radarize blocks.
+
+\section{Limitations and conclusion}
+
+This study has five important limitations.  First, the new WFM end-to-end
+results use the \texttt{main\_0} 29-sequence split rather than a completed five-split
+average.  Second, runtime, memory overhead, and real-time performance were not
+measured.  Third, the local Radarize reproduction and the published paper use
+different split/metric summaries and must not be conflated.  Fourth, several
+historical local result files are retained as provenance records even when the
+raw trajectory-evaluation artifact is no longer present.  Finally, the current
+complete WFM system remains worse than the dedicated Radarize pipeline.
+
+The main conclusion is therefore deliberately limited: WFM can replace the
+Radarize velocity estimator with nearly comparable local translation accuracy,
+and temporal adaptation substantially improves WFM rotation.  However, a
+complete WFM replacement does not yet match Radarize because of long-horizon
+rotation drift and scan-geometry errors.  Future work should focus on
+Radarize-compatible sequence supervision, explicit motion/scan geometry, and a
+Cartographer-aware mapping objective rather than simply increasing training
+epochs.
+
+\begin{thebibliography}{9}
+
+\bibitem{radarize}
+Emerson Sie, Xinyu Wu, Heyu Guo, and Deepak Vasisht.
+\newblock Radarize: Enhancing Radar SLAM with Generalizable Doppler-Based Odometry.
+\newblock MobiSys, 2024. Available at \url{https://arxiv.org/abs/2311.11260}.
+
+\bibitem{wavesfm}
+Ahmed Aboulfotouh and Hatem Abou-Zeid.
+\newblock Multimodal Wireless Foundation Models.
+\newblock arXiv preprint arXiv:2511.15162, 2025.
+
+\bibitem{eca}
+Q. Wang, B. Wu, P. Zhu, P. Li, W. Zuo, and Q. Hu.
+\newblock ECA-Net: Efficient Channel Attention for Deep Convolutional Neural Networks.
+\newblock In \emph{Proc. IEEE CVPR}, 2020. arXiv:1910.03151.
+
+\bibitem{cartographer}
+W. Hess, D. Kohler, H. Rapp, and D. Andor.
+\newblock Real-time loop closure in 2D LIDAR SLAM.
+\newblock In IEEE International Conference on Robotics and Automation, 2016.
+
+\end{thebibliography}
+
+\end{document}
